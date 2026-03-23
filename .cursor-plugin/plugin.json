@@ -1,0 +1,15 @@
+{
+  "name": "ai-handrail",
+  "displayName": "AI Handrail",
+  "description": "Legacy project modernization skills: safely understand, document, guard, and refactor old codebases with AI",
+  "version": "1.0.0",
+  "author": {
+    "name": "ForeverSc"
+  },
+  "homepage": "https://github.com/ForeverSc/ai-handrail",
+  "repository": "https://github.com/ForeverSc/ai-handrail",
+  "license": "MIT",
+  "keywords": ["legacy", "modernization", "refactoring", "safety", "guardrails", "technical-debt", "skills"],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
+}

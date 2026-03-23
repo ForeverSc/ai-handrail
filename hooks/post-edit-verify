@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# PostToolUse hook for AI Handrail
+# Fires after Edit/Write/NotebookEdit — reminds Claude to run verification tests
+# and surfaces verification-detection failures instead of silently swallowing them
+
+set -Eeuo pipefail
+
+handle_unexpected_error() {
+    local line_no="$1"
+    printf '[AI Handrail] post-edit-verify failed at line %s. Unable to determine verification guidance.\n' "${line_no}" >&2
+    exit 2
+}
+
+trap 'handle_unexpected_error "${LINENO}"' ERR
+
+# Read tool result from stdin
+input=$(cat)
+
+# Only activate if legacy-modernization docs exist
+if [ ! -d "docs/legacy-modernization" ]; then
+    exit 0
+fi
+
+extract_json_field() {
+    local field_name="$1"
+    echo "$input" | grep -o "\"${field_name}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*: *"//;s/"$//' 2>/dev/null || echo ""
+}
+
+escape_for_json() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+emit_reminder() {
+    local message="$1"
+    local escaped
+    escaped="$(escape_for_json "${message}")"
+    cat <<EOF
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "additionalContext": "${escaped}"
+  }
+}
+EOF
+    exit 0
+}
+
+emit_block() {
+    local reason="$1"
+    local escaped
+    escaped="$(escape_for_json "${reason}")"
+    cat <<EOF
+{
+  "decision": "block",
+  "reason": "${escaped}"
+}
+EOF
+    exit 0
+}
+
+file_path="$(extract_json_field file_path)"
+
+# Detect test runner from common config files.
+# If we see project/test signals but still cannot determine a command, surface that to Claude.
+test_cmd=""
+signal_reason=""
+
+if [ -f "package.json" ]; then
+    if grep -q '"test"' package.json 2>/dev/null; then
+        test_cmd="npm test"
+    else
+        signal_reason="package.json exists, but no \"test\" script was found"
+    fi
+fi
+
+if [ -z "${test_cmd}" ] && [ -f "Makefile" ]; then
+    if grep -q '^test:' Makefile 2>/dev/null; then
+        test_cmd="make test"
+    elif [ -z "${signal_reason}" ]; then
+        signal_reason="Makefile exists, but no test target was found"
+    fi
+fi
+
+if [ -z "${test_cmd}" ] && { [ -f "pytest.ini" ] || [ -f "pyproject.toml" ]; }; then
+    test_cmd="pytest"
+fi
+
+if [ -z "${test_cmd}" ] && [ -f "go.mod" ]; then
+    test_cmd="go test ./..."
+fi
+
+if [ -n "${test_cmd}" ]; then
+    if [ -n "${file_path}" ]; then
+        emit_reminder "[AI Handrail] '${file_path}' was modified. Run tests to verify no regressions: \`${test_cmd}\`. Check that all existing tests still pass before proceeding with further changes."
+    fi
+
+    emit_reminder "[AI Handrail] File modified. Run tests to verify no regressions: \`${test_cmd}\`. Check that all existing tests still pass before proceeding with further changes."
+fi
+
+if [ -n "${signal_reason}" ]; then
+    if [ -n "${file_path}" ]; then
+        emit_block "[AI Handrail] '${file_path}' was modified, but post-edit-verify could not determine a verification command: ${signal_reason}. Add an explicit test entrypoint before proceeding."
+    fi
+
+    emit_block "[AI Handrail] File modified, but post-edit-verify could not determine a verification command: ${signal_reason}. Add an explicit test entrypoint before proceeding."
+fi
+
+exit 0

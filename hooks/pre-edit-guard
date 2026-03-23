@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# PreToolUse hook for AI Handrail
+# Fires before Edit/Write/NotebookEdit — blocks risky source edits until docs and tests exist
+
+set -euo pipefail
+
+input=$(cat)
+
+if [ ! -d "docs/legacy-modernization" ]; then
+    exit 0
+fi
+
+extract_json_field() {
+    local field_name="$1"
+    echo "$input" | grep -o "\"${field_name}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*: *"//;s/"$//' 2>/dev/null || echo ""
+}
+
+extract_json_field_from_text() {
+    local text="$1"
+    local field_name="$2"
+    echo "${text}" | grep -o "\"${field_name}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*: *"//;s/"$//' 2>/dev/null || echo ""
+}
+
+file_path="$(extract_json_field file_path)"
+if [ -z "${file_path}" ]; then
+    exit 0
+fi
+
+normalize_file_path() {
+    local raw_path="$1"
+    local cwd_path
+    cwd_path="$(pwd)"
+
+    case "${raw_path}" in
+        "${cwd_path}"/*)
+            printf '%s' "${raw_path#${cwd_path}/}"
+            ;;
+        ./*)
+            printf '%s' "${raw_path#./}"
+            ;;
+        *)
+            printf '%s' "${raw_path}"
+            ;;
+    esac
+}
+
+normalized_file_path="$(normalize_file_path "${file_path}")"
+
+escape_for_json() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+emit_allow() {
+    local message="$1"
+    local escaped
+    escaped="$(escape_for_json "${message}")"
+    cat <<EOF
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "additionalContext": "${escaped}"
+  }
+}
+EOF
+    exit 0
+}
+
+emit_block() {
+    local reason="$1"
+    local escaped
+    escaped="$(escape_for_json "${reason}")"
+    cat <<EOF
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "${escaped}"
+  }
+}
+EOF
+    exit 0
+}
+
+is_doc_file() {
+    case "$1" in
+        docs/legacy-modernization/*|docs/plans/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_test_file() {
+    case "$1" in
+        tests/*|*/tests/*|__tests__/*|*/__tests__/*|*.test.*|*.spec.*|*_test.*|conftest.py)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_guardrail_bootstrap_file() {
+    case "$1" in
+        package.json|package-lock.json|npm-shrinkwrap.json|pnpm-lock.yaml|yarn.lock|bun.lock|bun.lockb|jest.config.*|vitest.config.*|pytest.ini)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+if is_doc_file "${normalized_file_path}" || is_test_file "${normalized_file_path}" || is_guardrail_bootstrap_file "${normalized_file_path}"; then
+    emit_allow "[AI Handrail] Allowing edit to '${normalized_file_path}' because documentation, test files, and test infrastructure bootstrap files are the path to satisfying the safety gate."
+fi
+
+is_guarded_source_file() {
+    case "$1" in
+        src/*|app/*|lib/*|pages/*|components/*|server/*|client/*|api/*|routes/*|controllers/*|models/*|services/*|views/*|domain/*|features/*|packages/*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_gray_zone_candidate_file() {
+    case "$1" in
+        scripts/*|tools/*|bin/*|ops/*|infra/*|migrations/*|db/migrate/*|ci/*|.github/*|.circleci/*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_gray_zone_file() {
+    if is_doc_file "$1" || is_test_file "$1" || is_guardrail_bootstrap_file "$1" || is_guarded_source_file "$1"; then
+        return 1
+    fi
+    is_gray_zone_candidate_file "$1"
+}
+
+risk_docs="docs/legacy-modernization/shared/risk-registry.md"
+test_baselines_glob="docs/legacy-modernization/domains/*/test-baseline.md"
+path_token="\`${normalized_file_path}\`"
+
+find_matching_line() {
+    local pattern="$1"
+    local scope="$2"
+    grep -RinF -- "${pattern}" ${scope} 2>/dev/null | head -1 || true
+}
+
+find_mapping_line() {
+    grep -RinF -- "${path_token}" ${test_baselines_glob} 2>/dev/null | head -1 || true
+}
+
+matching_risk_line="$(find_matching_line "${path_token}" "${risk_docs} docs/legacy-modernization/domains/*/risks.md docs/legacy-modernization/domains/*/module-map.md")"
+mapping_line="$(find_mapping_line)"
+
+if [ -n "${matching_risk_line}" ]; then
+    case "${matching_risk_line}" in
+        *TEST-MISSING*)
+            emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. Risk label TEST-MISSING is documented. Add or update the covering test first, record it in test-baseline.md, then return to this source file."
+            ;;
+        *DOC-MISSING*)
+            emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. Risk label DOC-MISSING is documented. Fill in the relevant docs/legacy-modernization domain docs first, then return to this source file."
+            ;;
+        *LEGACY-SEALED*)
+            emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. Risk label LEGACY-SEALED is documented. Get explicit approval and capture safe guardrails before editing this source file."
+            ;;
+        *HUMAN-REVIEW*)
+            emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. Risk label HUMAN-REVIEW is documented. Stop and ask the user before changing this source file."
+            ;;
+    esac
+fi
+
+case "${mapping_line}" in
+    *BLOCKED-TEST-MISSING*)
+        emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. The module-to-test mapping still marks this file as BLOCKED-TEST-MISSING. Add the missing test coverage first."
+        ;;
+    *BLOCKED-DOC-MISSING*)
+        emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. The module-to-test mapping still marks this file as BLOCKED-DOC-MISSING. Complete the missing documentation first."
+        ;;
+esac
+
+if is_guarded_source_file "${normalized_file_path}"; then
+    if [ -z "${mapping_line}" ]; then
+        emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. No module-to-test mapping was found in docs/legacy-modernization/domains/*/test-baseline.md. Add the covering test and record the mapping before editing this source file."
+    fi
+
+    emit_allow "[AI Handrail] Editing '${normalized_file_path}'. Confirm the documented risks and mapped tests still describe the module before changing it."
+fi
+
+if is_gray_zone_file "${normalized_file_path}"; then
+    helper_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gray-zone-adjudicator"
+    file_exists="false"
+    if [ -e "${normalized_file_path}" ]; then
+        file_exists="true"
+    fi
+
+    user_intent_hint="${AI_HANDRAIL_EDIT_HINT:-edit}"
+    if [ -z "${user_intent_hint}" ]; then
+        user_intent_hint="edit"
+    fi
+
+    gray_zone_payload=$(cat <<EOF
+{
+  "file_path": "$(escape_for_json "${normalized_file_path}")",
+  "file_exists": ${file_exists},
+  "matched_hard_allow_rule": false,
+  "matched_hard_deny_rule": false,
+  "risk_labels": [],
+  "mapping_status": "UNKNOWN",
+  "neighboring_tests_exist": false,
+  "docs_exist": $( [ -d "docs/legacy-modernization" ] && printf 'true' || printf 'false' ),
+  "user_intent_hint": "$(escape_for_json "${user_intent_hint}")"
+}
+EOF
+)
+
+    adjudication_result="$(printf '%s' "${gray_zone_payload}" | bash "${helper_script}")"
+    decision="$(extract_json_field_from_text "${adjudication_result}" decision)"
+    reason="$(extract_json_field_from_text "${adjudication_result}" reason)"
+
+    case "${decision}" in
+        allow)
+            emit_allow "[AI Handrail] Gray-zone edit to '${normalized_file_path}' approved by adjudicator: ${reason}"
+            ;;
+        deny|ask_user)
+            emit_block "[AI Handrail] Gray-zone edit to '${normalized_file_path}' requires attention: ${reason}"
+            ;;
+        *)
+            emit_block "[AI Handrail] Gray-zone edit to '${normalized_file_path}' requires attention: Gray-zone adjudicator returned an invalid decision."
+            ;;
+    esac
+fi
+
+emit_block "[AI Handrail] Blocked edit to '${normalized_file_path}'. This file could not be classified as documentation, tests, test infrastructure, guarded source, or gray-zone support code. Stop and ask the user before changing it."

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# SessionStart hook for AI Handrail
+# Injects legacy-project awareness context when docs/legacy-modernization/ exists
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Read the root SKILL.md content
+skill_content=""
+if [ -f "${PLUGIN_ROOT}/SKILL.md" ]; then
+    skill_content=$(cat "${PLUGIN_ROOT}/SKILL.md" 2>/dev/null || echo "")
+fi
+
+# Check if legacy-modernization docs exist in the current project
+legacy_docs_exist="false"
+doc_summary=""
+if [ -d "docs/legacy-modernization" ]; then
+    legacy_docs_exist="true"
+    # Build a quick summary of available docs
+    doc_summary="Legacy modernization docs found in this project:\\n"
+    for f in docs/legacy-modernization/*.md; do
+        [ -f "$f" ] && doc_summary="${doc_summary}  - ${f}\\n"
+    done
+    if [ -d "docs/legacy-modernization/domains" ]; then
+        for d in docs/legacy-modernization/domains/*/; do
+            [ -d "$d" ] && doc_summary="${doc_summary}  - ${d}\\n"
+        done
+    fi
+fi
+
+# Escape string for JSON
+escape_for_json() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# Build context message
+context=""
+if [ "$legacy_docs_exist" = "true" ]; then
+    context="<IMPORTANT>
+AI Handrail is active for this project.
+
+${doc_summary}
+
+BEFORE making any code changes:
+1. Read the relevant domain docs in docs/legacy-modernization/ to understand the area you are modifying
+2. Check docs/legacy-modernization/shared/risk-registry.md for risk labels on affected modules
+3. Identify existing tests that cover the area you are changing
+4. Run existing tests BEFORE making changes to establish a passing baseline
+5. After changes, run tests again to verify no regressions
+
+If a module is tagged P0-CRITICAL, HIGH-RISK, or LEGACY-SEALED — read its full documentation and test baseline before touching it. If HUMAN-REVIEW is required, stop and ask the user.
+
+For full methodology, load the ai-handrail skill.
+</IMPORTANT>"
+else
+    context="<IMPORTANT>
+AI Handrail skills are available. If this is a legacy project that needs safe modernization, start with the legacy-discovery skill to build understanding before making changes. Run: use the ai-handrail:legacy-discovery skill.
+</IMPORTANT>"
+fi
+
+context_escaped=$(escape_for_json "$context")
+
+cat <<EOF
+{
+  "additional_context": "${context_escaped}",
+  "hookSpecificOutput": {
+    "hookEventName": "SessionStart",
+    "additionalContext": "${context_escaped}"
+  }
+}
+EOF
+
+exit 0

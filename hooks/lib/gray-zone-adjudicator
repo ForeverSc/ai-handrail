@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Wraps an optional gray-zone adjudicator command and normalizes its output.
+
+set -euo pipefail
+
+input="$(cat)"
+
+escape_for_json() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+emit_response() {
+    local decision="$1"
+    local confidence="$2"
+    local reason="$3"
+    local escaped_reason
+    escaped_reason="$(escape_for_json "${reason}")"
+    cat <<EOF
+{
+  "decision": "${decision}",
+  "confidence": ${confidence},
+  "reason": "${escaped_reason}"
+}
+EOF
+}
+
+extract_json_field_from_text() {
+    local text="$1"
+    local field_name="$2"
+    local quoted
+    quoted="$(echo "${text}" | grep -o "\"${field_name}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed 's/.*: *"//;s/"$//' 2>/dev/null || true)"
+    if [ -n "${quoted}" ]; then
+        printf '%s' "${quoted}"
+        return 0
+    fi
+
+    echo "${text}" | grep -o "\"${field_name}\"[[:space:]]*:[[:space:]]*[^,}]*" | head -1 | sed 's/.*:[[:space:]]*//;s/[[:space:]]*$//' 2>/dev/null | sed 's/^"//;s/"$//' || echo ""
+}
+
+ask_user_response() {
+    local reason="$1"
+    emit_response "ask_user" "0.00" "${reason}"
+}
+
+adjudicator_cmd="${AI_HANDRAIL_GRAY_ZONE_ADJUDICATOR_CMD:-}"
+if [ -z "${adjudicator_cmd}" ]; then
+    ask_user_response "No gray-zone adjudicator command configured."
+    exit 0
+fi
+
+if [ ! -x "${adjudicator_cmd}" ]; then
+    ask_user_response "Configured gray-zone adjudicator command is not executable."
+    exit 0
+fi
+
+set +e
+raw_output="$(printf '%s' "${input}" | "${adjudicator_cmd}" 2>/dev/null)"
+status=$?
+set -e
+
+if [ "${status}" -ne 0 ] || [ -z "${raw_output}" ]; then
+    ask_user_response "Gray-zone adjudicator command failed or returned no output."
+    exit 0
+fi
+
+decision="$(extract_json_field_from_text "${raw_output}" decision)"
+confidence_text="$(extract_json_field_from_text "${raw_output}" confidence)"
+reason="$(extract_json_field_from_text "${raw_output}" reason)"
+
+case "${decision}" in
+    allow|deny|ask_user)
+        ;;
+    *)
+        ask_user_response "Gray-zone adjudicator response was malformed."
+        exit 0
+        ;;
+esac
+
+if ! echo "${confidence_text}" | grep -Eq '^[0-9]+([.][0-9]+)?$'; then
+    ask_user_response "Gray-zone adjudicator response was malformed."
+    exit 0
+fi
+
+if awk -v confidence="${confidence_text}" 'BEGIN { exit !(confidence + 0 < 0.8) }'; then
+    ask_user_response "Gray-zone adjudicator confidence was below threshold."
+    exit 0
+fi
+
+if [ -z "${reason}" ]; then
+    reason="Gray-zone adjudicator returned no reason."
+fi
+
+emit_response "${decision}" "${confidence_text}" "${reason}"
