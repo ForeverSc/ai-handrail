@@ -15,6 +15,9 @@ It does not try to rewrite a legacy project in one shot. Instead, it first resha
 - Only then move into a **small-step, verifiable, rollback-safe modernization flow**
 
 ### Problem
+Legacy projects are like old houses that have been lived in for years:
+only the long-time maintainers know which switch controls which light, which door needs to be lifted slightly to close, and which wire should never be touched.
+If AI jumps in without that context, it may remove things that “look unnecessary” or replace implementations that “look outdated” — and end up breaking critical paths.
 
 | Legacy reality | What AI does without guardrails |
 |------------|-------------------|
